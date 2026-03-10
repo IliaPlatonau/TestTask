@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RAG QA Demo</title>
+    <style>
+      :root {
+        --bg: #f5f7fb;
+        --surface: #ffffff;
+        --text: #1f2937;
+        --muted: #6b7280;
+        --accent: #0f766e;
+        --accent-2: #14b8a6;
+        --error: #b91c1c;
+        --ok: #0f766e;
+        --border: #d1d5db;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: "Segoe UI", Tahoma, sans-serif;
+        background: radial-gradient(circle at top left, #d9f99d, transparent 35%),
+          radial-gradient(circle at top right, #bae6fd, transparent 32%), var(--bg);
+        color: var(--text);
+      }
+      .wrap {
+        max-width: 960px;
+        margin: 24px auto;
+        padding: 0 16px 32px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 16px;
+        margin-bottom: 14px;
+        box-shadow: 0 10px 20px rgba(15, 23, 42, 0.05);
+      }
+      h1 {
+        font-size: 24px;
+        margin: 4px 0 16px;
+      }
+      h2 {
+        font-size: 18px;
+        margin: 0 0 12px;
+      }
+      p {
+        margin: 8px 0;
+        color: var(--muted);
+      }
+      label {
+        display: block;
+        font-weight: 600;
+        margin: 8px 0 6px;
+      }
+      input[type="text"],
+      textarea,
+      input[type="file"] {
+        width: 100%;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 14px;
+        font-family: inherit;
+        background: #fff;
+      }
+      textarea {
+        min-height: 86px;
+        resize: vertical;
+      }
+      .row {
+        display: flex;
+        gap: 10px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      button {
+        border: 0;
+        border-radius: 10px;
+        padding: 10px 14px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        color: white;
+        background: linear-gradient(130deg, var(--accent), var(--accent-2));
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .muted {
+        color: var(--muted);
+      }
+      .status {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #ecfeff;
+        border: 1px solid #a5f3fc;
+      }
+      .error {
+        color: var(--error);
+        font-weight: 600;
+      }
+      .ok {
+        color: var(--ok);
+        font-weight: 600;
+      }
+      pre {
+        overflow: auto;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: #f8fafc;
+        padding: 10px;
+        margin: 0;
+        font-size: 12px;
+      }
+      @media (max-width: 640px) {
+        h1 {
+          font-size: 20px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>RAG QA Demo</h1>
+      <div class="card">
+        <h2>1) Загрузка файла</h2>
+        <p>Загрузите `.docx` документ, после индексации получите `file_id`.</p>
+        <form id="uploadForm">
+          <input id="docxFile" type="file" accept=".docx" required />
+          <div class="row" style="margin-top: 10px">
+            <button id="uploadBtn" type="submit">Загрузить</button>
+            <span id="uploadStatus" class="muted"></span>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>2) Вопрос по документу</h2>
+        <label for="fileIdInput">File ID</label>
+        <input id="fileIdInput" type="text" placeholder="Вставьте file_id" />
+
+        <label for="questionInput">Вопрос</label>
+        <textarea
+          id="questionInput"
+          placeholder="Например: Укажи предмет договора"
+        ></textarea>
+
+        <div class="row" style="margin-top: 10px">
+          <button id="askBtn">Отправить вопрос</button>
+          <span id="questionStatus" class="status muted">Ожидание запроса...</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3) Ответ</h2>
+        <pre id="resultBox">{}</pre>
+      </div>
+    </div>
+
+    <script>
+      const uploadForm = document.getElementById("uploadForm");
+      const uploadBtn = document.getElementById("uploadBtn");
+      const uploadStatus = document.getElementById("uploadStatus");
+      const fileInput = document.getElementById("docxFile");
+      const fileIdInput = document.getElementById("fileIdInput");
+
+      const askBtn = document.getElementById("askBtn");
+      const questionInput = document.getElementById("questionInput");
+      const questionStatus = document.getElementById("questionStatus");
+      const resultBox = document.getElementById("resultBox");
+
+      let pollTimer = null;
+
+      function setResult(payload) {
+        resultBox.textContent = JSON.stringify(payload, null, 2);
+      }
+
+      function stopPolling() {
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      uploadForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        stopPolling();
+        uploadStatus.textContent = "";
+        setResult({});
+
+        if (!fileInput.files.length) {
+          uploadStatus.textContent = "Выберите файл.";
+          uploadStatus.className = "error";
+          return;
+        }
+
+        const fd = new FormData();
+        fd.append("file", fileInput.files[0]);
+
+        uploadBtn.disabled = true;
+        uploadStatus.textContent = "Индексация...";
+        uploadStatus.className = "muted";
+
+        try {
+          const res = await fetch("/files", { method: "POST", body: fd });
+          const payload = await res.json();
+
+          if (!res.ok) {
+            throw new Error(payload.detail || "Ошибка загрузки.");
+          }
+
+          fileIdInput.value = payload.file_id;
+          uploadStatus.textContent = `Готово. chunks=${payload.chunks}`;
+          uploadStatus.className = "ok";
+          setResult(payload);
+        } catch (err) {
+          uploadStatus.textContent = err.message;
+          uploadStatus.className = "error";
+        } finally {
+          uploadBtn.disabled = false;
+        }
+      });
+
+      askBtn.addEventListener("click", async () => {
+        stopPolling();
+        questionStatus.textContent = "Отправка...";
+        questionStatus.className = "status muted";
+        setResult({});
+
+        const file_id = fileIdInput.value.trim();
+        const question = questionInput.value.trim();
+
+        if (!file_id) {
+          questionStatus.textContent = "Укажите file_id.";
+          questionStatus.className = "status error";
+          return;
+        }
+        if (question.length < 3) {
+          questionStatus.textContent = "Слишком короткий вопрос.";
+          questionStatus.className = "status error";
+          return;
+        }
+
+        try {
+          const res = await fetch("/questions", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ file_id, question }),
+          });
+          const payload = await res.json();
+
+          if (!res.ok) {
+            throw new Error(payload.detail || "Ошибка создания вопроса.");
+          }
+
+          setResult(payload);
+          questionStatus.textContent = `question_id=${payload.question_id}. Обработка...`;
+          questionStatus.className = "status muted";
+
+          pollTimer = setInterval(async () => {
+            const pollRes = await fetch(`/questions/${payload.question_id}`);
+            const pollPayload = await pollRes.json();
+            setResult(pollPayload);
+
+            if (!pollRes.ok) {
+              questionStatus.textContent = pollPayload.detail || "Ошибка polling.";
+              questionStatus.className = "status error";
+              stopPolling();
+              return;
+            }
+
+            if (pollPayload.status === "done") {
+              questionStatus.textContent = "Готово";
+              questionStatus.className = "status ok";
+              stopPolling();
+            } else if (pollPayload.status === "error") {
+              questionStatus.textContent = pollPayload.error || "Ошибка обработки.";
+              questionStatus.className = "status error";
+              stopPolling();
+            }
+          }, 1200);
+        } catch (err) {
+          questionStatus.textContent = err.message;
+          questionStatus.className = "status error";
+        }
+      });
+    </script>
+  </body>
+</html>
+
