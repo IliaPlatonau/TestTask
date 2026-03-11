@@ -44,13 +44,13 @@ services:
       CHAT_NUM_THREAD: "8"
       CHAT_KEEP_ALIVE: "30m"
       EMBEDDING_MODEL: nomic-embed-text
-      USE_VECTOR_RETRIEVAL: "true"
+      USE_VECTOR_RETRIEVAL: "false"
       INCLUDE_TABLES: "false"
       CHUNK_SIZE: "1400"
       CHUNK_OVERLAP: "120"
-      BM25_K: "4"
-      VECTOR_K: "4"
-      CONTEXT_K: "3"
+      BM25_K: "6"
+      VECTOR_K: "6"
+      CONTEXT_K: "5"
       CHROMA_DIR: /app/data/chroma
     volumes:
       - app_data:/app/data

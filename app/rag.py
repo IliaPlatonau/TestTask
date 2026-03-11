@@ -37,7 +37,7 @@ class RAGService:
         self._splitter = RecursiveCharacterTextSplitter(
             chunk_size=settings.chunk_size,
             chunk_overlap=settings.chunk_overlap,
-            separators=["\n\n", "\n", ". ", " "],
+            separators=["\n\n", "\n", "\\n\\n", "\\n", ". ", " "],
         )
         self._embeddings = OllamaEmbeddings(
             model=settings.embedding_model,
@@ -47,6 +47,7 @@ class RAGService:
             model=settings.chat_model,
             base_url=settings.ollama_base_url,
             temperature=0.0,
+            format="json",
             reasoning=settings.chat_reasoning,
             num_ctx=settings.chat_num_ctx,
             num_predict=settings.chat_num_predict,
@@ -139,6 +140,8 @@ class RAGService:
         unique_docs: list[Document] = []
         seen: set[str] = set()
         for doc in docs:
+            if self._is_noisy_chunk(doc.page_content):
+                continue
             key = f"{doc.metadata.get('file_id')}:{doc.metadata.get('chunk_id')}"
             if key in seen:
                 continue
@@ -155,22 +158,53 @@ class RAGService:
             raise ValueError("File is not a valid .docx document.") from exc
 
         sections: list[str] = []
-        for paragraph in doc.paragraphs:
-            text = paragraph.text.strip()
-            if text:
-                sections.append(text)
+        seen_sections: set[str] = set()
 
-        if self._settings.include_tables:
-            for table in doc.tables:
+        def append_section(value: str) -> None:
+            normalized = re.sub(r"\s+", " ", value).strip()
+            if not normalized or normalized in seen_sections:
+                return
+            seen_sections.add(normalized)
+            sections.append(normalized)
+
+        def collect_paragraphs(paragraphs: list[Any]) -> None:
+            for paragraph in paragraphs:
+                append_section(paragraph.text)
+
+        def collect_tables(tables: list[Any]) -> None:
+            for table in tables:
                 for row in table.rows:
-                    cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
-                    if cells:
-                        sections.append(" | ".join(cells))
+                    cells = [re.sub(r"\s+", " ", cell.text).strip() for cell in row.cells]
+                    non_empty_cells = [cell for cell in cells if cell]
+                    if non_empty_cells:
+                        append_section(" | ".join(non_empty_cells))
+
+        collect_paragraphs(doc.paragraphs)
+        if self._settings.include_tables:
+            collect_tables(doc.tables)
+
+        # Legal documents often keep dates in headers/footers.
+        for section in doc.sections:
+            collect_paragraphs(section.header.paragraphs)
+            collect_paragraphs(section.footer.paragraphs)
+            if self._settings.include_tables:
+                collect_tables(section.header.tables)
+                collect_tables(section.footer.tables)
 
         merged = "\n".join(sections).strip()
+        merged = merged.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", " ")
+        merged = merged.replace("\r\n", "\n").replace("\r", "\n")
         merged = re.sub(r"[ \t]+", " ", merged)
         merged = re.sub(r"\n{2,}", "\n", merged)
-        return merged
+        cleaned_lines: list[str] = []
+        seen_lines: set[str] = set()
+        for raw_line in merged.split("\n"):
+            line = self._sanitize_line(raw_line)
+            if not line or line in seen_lines:
+                continue
+            seen_lines.add(line)
+            cleaned_lines.append(line)
+        return "\n".join(cleaned_lines)
 
     def _format_context(self, docs: list[Document]) -> str:
         return "\n\n".join(doc.page_content.strip() for doc in docs if doc.page_content.strip())
@@ -188,6 +222,51 @@ class RAGService:
             "source": str(doc.metadata.get("source", "uploaded.docx")),
             "quote": quote,
         }
+
+    def _sanitize_line(self, raw_line: str) -> str:
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            return ""
+
+        line = line.replace("№", "№ номер ")
+        line = line.replace("**", "")
+        line = re.sub(r"^#+\s*", "", line)
+
+        if line.startswith("---"):
+            return ""
+        if line.count("|") >= 4:
+            return ""
+        if re.fullmatch(r"[-:| ]+", line):
+            return ""
+
+        tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", line.lower())
+        if len(tokens) >= 12 and len(set(tokens)) <= 2:
+            return ""
+
+        has_date = bool(
+            re.search(r"\b\d{2}\.\d{2}\.\d{4}\b", line)
+            or re.search(r"от\s+[«\"]?\d{1,2}[»\"]?\s+[А-Яа-яЁё]+\s+20\d{2}", line)
+        )
+        if has_date and "дата" not in line.lower():
+            line = f"дата {line}"
+
+        return line
+
+    def _is_noisy_chunk(self, text: str) -> bool:
+        normalized = re.sub(r"\s+", " ", text).strip()
+        if not normalized:
+            return True
+
+        if normalized.count("|") >= 20:
+            return True
+
+        tokens = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", normalized.lower())
+        if len(tokens) >= 30:
+            unique_ratio = len(set(tokens)) / max(len(tokens), 1)
+            if unique_ratio < 0.12:
+                return True
+
+        return False
 
     def _extract_answer(self, raw: str) -> str:
         candidate = self._strip_code_fence(raw).strip()
